@@ -12,6 +12,7 @@
  */
 
 import { handleMcpRequest } from './mcp.js';
+import { currentMonthRangeUtc, monthRangeUtc, resolveTimeZone, toUtcIso, toUtcIsoBoundary } from './dateTime.js';
 
 
 // A helper function to add CORS headers to a response
@@ -25,7 +26,6 @@ function addCorsHeaders(response: Response): Response {
 
 const DEFAULT_USER_ID = 1; // Add default user ID
 
-const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
 type TransactionRow = {
 	transaction_id: number;
@@ -39,22 +39,13 @@ type TransactionRow = {
 	payment_category_id: number;
 };
 
-function normalizeToUtcIso(value: unknown): string | null {
-	if (typeof value !== 'string' || value.trim() === '') {
-		return null;
-	}
-
-	const input = value.trim();
-	if (DATE_ONLY_REGEX.test(input)) {
-		return `${input}T00:00:00.000Z`;
-	}
-
-	const parsed = new Date(input);
-	if (Number.isNaN(parsed.getTime())) {
-		return null;
-	}
-
-	return parsed.toISOString();
+/**
+ * Normalize a stored or supplied transaction_date to UTC ISO.
+ * Date-only / naive values are read in `timeZone` (default Asia/Taipei),
+ * matching the MCP server; see src/dateTime.ts.
+ */
+function normalizeToUtcIso(value: unknown, timeZone?: string): string | null {
+	return toUtcIso(value, timeZone);
 }
 
 function normalizeTransactionRow(row: unknown): TransactionRow {
@@ -65,21 +56,8 @@ function normalizeTransactionRow(row: unknown): TransactionRow {
 	};
 }
 
-function getYearMonthUtcRange(year: string, month: string): { startDateUtc: string; endDateUtc: string } | null {
-	const yearNumber = Number(year);
-	const monthNumber = Number(month);
-	if (!Number.isInteger(yearNumber) || !Number.isInteger(monthNumber) || monthNumber < 1 || monthNumber > 12) {
-		return null;
-	}
-
-	const monthStartUtc = new Date(Date.UTC(yearNumber, monthNumber - 1, 1, 0, 0, 0, 0));
-	const nextMonthStartUtc = new Date(Date.UTC(yearNumber, monthNumber, 1, 0, 0, 0, 0));
-	const monthEndUtc = new Date(nextMonthStartUtc.getTime() - 1);
-
-	return {
-		startDateUtc: monthStartUtc.toISOString(),
-		endDateUtc: monthEndUtc.toISOString(),
-	};
+function getYearMonthUtcRange(year: string, month: string, timeZone: string): { startDateUtc: string; endDateUtc: string } | null {
+	return monthRangeUtc(Number(year), Number(month), timeZone);
 }
 
 function parseCommaSeparatedIds(idString: string): number[] {
@@ -93,21 +71,6 @@ function parseCommaSeparatedIds(idString: string): number[] {
 		start = end + 1;
 	}
 	return ids;
-}
-
-function getCurrentMonthUtcRange(): { startDateUtc: string; endDateUtc: string } {
-	const now = new Date();
-	const year = now.getUTCFullYear();
-	const month = now.getUTCMonth();
-
-	const monthStartUtc = new Date(Date.UTC(year, month, 1, 0, 0, 0, 0));
-	const nextMonthStartUtc = new Date(Date.UTC(year, month + 1, 1, 0, 0, 0, 0));
-	const monthEndUtc = new Date(nextMonthStartUtc.getTime() - 1);
-
-	return {
-		startDateUtc: monthStartUtc.toISOString(),
-		endDateUtc: monthEndUtc.toISOString(),
-	};
 }
 
 function extractColumnsFromCreateTableSql(sql: string): string[] {
@@ -241,8 +204,12 @@ export default {
 					const year = url.searchParams.get('year');
 					const month = url.searchParams.get('month');
 					const searchTerm = url.searchParams.get('search');
-					const startDate = normalizeToUtcIso(url.searchParams.get('startDate'));
-					const endDate = normalizeToUtcIso(url.searchParams.get('endDate'));
+					const timeZone = resolveTimeZone(url.searchParams.get('timezone'));
+					if (!timeZone) {
+						return addCorsHeaders(new Response('Invalid timezone query param. Use an IANA time zone like Asia/Taipei.', { status: 400 }));
+					}
+					const startDate = toUtcIsoBoundary(url.searchParams.get('startDate'), 'start', timeZone);
+					const endDate = toUtcIsoBoundary(url.searchParams.get('endDate'), 'end', timeZone);
 					const minAmount = url.searchParams.get('minAmount');
 					const maxAmount = url.searchParams.get('maxAmount');
 					const itemCategoryId = url.searchParams.get('itemCategoryId');
@@ -276,7 +243,7 @@ export default {
 						query += ` AND datetime(t.transaction_date) <= datetime(?)`;
 						bindings.push(endDate);
 					} else {
-						const monthRange = year && month ? getYearMonthUtcRange(year, month) : getCurrentMonthUtcRange();
+						const monthRange = year && month ? getYearMonthUtcRange(year, month, timeZone) : currentMonthRangeUtc(new Date(), timeZone);
 						if (!monthRange) {
 							return addCorsHeaders(new Response('Invalid year/month query params', { status: 400 }));
 						}
@@ -334,7 +301,11 @@ export default {
 							return addCorsHeaders(new Response('Missing required fields', { status: 400 }));
 						}
 
-						const transactionDateUtc = normalizeToUtcIso(body.transaction_date);
+						const timeZone = resolveTimeZone(body.timezone);
+						if (!timeZone) {
+							return addCorsHeaders(new Response('Invalid timezone. Use an IANA time zone like Asia/Taipei.', { status: 400 }));
+						}
+						const transactionDateUtc = normalizeToUtcIso(body.transaction_date, timeZone);
 						if (!transactionDateUtc) {
 							return addCorsHeaders(new Response('Invalid transaction_date. Must be a valid date-time.', { status: 400 }));
 						}
@@ -489,7 +460,11 @@ export default {
 							return addCorsHeaders(new Response('Missing required fields', { status: 400 }));
 						}
 
-						const transactionDateUtc = normalizeToUtcIso(body.transaction_date);
+						const timeZone = resolveTimeZone(body.timezone);
+						if (!timeZone) {
+							return addCorsHeaders(new Response('Invalid timezone. Use an IANA time zone like Asia/Taipei.', { status: 400 }));
+						}
+						const transactionDateUtc = normalizeToUtcIso(body.transaction_date, timeZone);
 						if (!transactionDateUtc) {
 							return addCorsHeaders(new Response('Invalid transaction_date. Must be a valid date-time.', { status: 400 }));
 						}
