@@ -69,6 +69,8 @@ The backend also exposes a [Model Context Protocol](https://modelcontextprotocol
 
 **Amount convention:** positive = expense, negative = income (same as the UI).
 
+**Dates / time zones:** `transaction_date` is stored and returned as a UTC ISO 8601 string. The three date-taking tools (`get_transactions`, `create_transaction`, `update_transaction`) accept an optional `timezone` parameter (IANA name, default `Asia/Taipei`): date-only values (`YYYY-MM-DD`), naive date-times (no offset), and `year`/`month` or `start_date`/`end_date` day boundaries are interpreted in that zone, so a Taipei calendar day/month means the Taipei day/month — not the UTC one. Values with an explicit offset (`Z` or `+HH:mm`) are absolute and unaffected. Calendar-invalid dates such as `2026-02-30` are rejected. The REST API follows the same rules (`timezone` query parameter on `GET /api/transactions`, `timezone` body field on create/update).
+
 ### Authentication
 
 Set the `MCP_AUTH_TOKEN` secret to require a token. When set, the token may be supplied either:

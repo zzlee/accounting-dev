@@ -1,47 +1,14 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { createMcpHandler } from 'agents/mcp/server';
 import { z } from 'zod';
+import { monthRangeUtc, resolveTimeZone, toUtcIso, toUtcIsoBoundary } from './dateTime.js';
 
-const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
-
-/** Convert a user-supplied date into a UTC ISO string. Date-only input is treated as start of day. Returns null for invalid input. */
-function toUtcIso(value: string): string | null {
-	const input = value.trim();
-	if (DATE_ONLY_REGEX.test(input)) {
-		return `${input}T00:00:00.000Z`;
-	}
-	const parsed = new Date(input);
-	if (Number.isNaN(parsed.getTime())) {
-		return null;
-	}
-	return parsed.toISOString();
-}
-
-/**
- * Normalize a range boundary into UTC ISO.
- * Date-only `end` boundaries are expanded to the end of that day (23:59:59.999Z) so the whole day is included.
- */
-function toUtcIsoBoundary(value: string, boundary: 'start' | 'end'): string | null {
-	const input = value.trim();
-	if (DATE_ONLY_REGEX.test(input)) {
-		return boundary === 'end' ? `${input}T23:59:59.999Z` : `${input}T00:00:00.000Z`;
-	}
-	const parsed = new Date(input);
-	if (Number.isNaN(parsed.getTime())) {
-		return null;
-	}
-	return parsed.toISOString();
-}
-
-/** Build the inclusive UTC start/end boundaries for a calendar month. Returns null for an invalid year/month. */
-function monthUtcRange(year: number, month: number): { start: string; end: string } | null {
-	if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
-		return null;
-	}
-	const start = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
-	const end = new Date(Date.UTC(year, month, 1, 0, 0, 0, 0) - 1);
-	return { start: start.toISOString(), end: end.toISOString() };
-}
+const timeZoneSchema = z
+	.string()
+	.optional()
+	.describe(
+		'IANA time zone used to interpret date-only and naive (offset-less) date-times, and calendar day/month boundaries (default Asia/Taipei). Values with an explicit offset (Z or +HH:mm) are unaffected.',
+	);
 
 export function createServer(env: Env) {
 	const server = new McpServer(
@@ -51,7 +18,7 @@ export function createServer(env: Env) {
 		},
 		{
 			instructions:
-				'Personal expense tracker. Amounts are signed: positive = expense (money spent), negative = income (money received). Dates are ISO 8601 (YYYY-MM-DD or full ISO-8601 date-time). Before creating or updating a transaction, call get_item_categories and get_payment_categories to resolve the correct category IDs. user_id defaults to 1.',
+				'Personal expense tracker. Amounts are signed: positive = expense (money spent), negative = income (money received). Dates are ISO 8601 (YYYY-MM-DD or full ISO-8601 date-time) and are stored/returned in UTC. Date-only and naive (offset-less) values are interpreted in the timezone parameter (default Asia/Taipei); pass an explicit offset (Z or +HH:mm) for absolute instants. Before creating or updating a transaction, call get_item_categories and get_payment_categories to resolve the correct category IDs. user_id defaults to 1.',
 		}
 	);
 
@@ -69,13 +36,13 @@ export function createServer(env: Env) {
 					.string()
 					.optional()
 					.describe(
-						'Start date (ISO format like YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss.sssZ). Filters transactions on or after this date; a date-only value is treated as the start of that day.'
+						'Start date (ISO format like YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss.sssZ). Filters transactions on or after this date; a date-only value is the start of that calendar day in the timezone parameter.'
 					),
 				end_date: z
 					.string()
 					.optional()
 					.describe(
-						'End date (ISO format). Filters transactions on or before this date, inclusive of the whole day: a date-only value like YYYY-MM-DD is expanded to the end of that day (23:59:59.999).'
+						'End date (ISO format). Filters transactions on or before this date, inclusive of the whole day: a date-only value like YYYY-MM-DD is expanded to the end of that calendar day (23:59:59.999) in the timezone parameter.'
 					),
 				item_category_id: z.number().int().optional().describe('Filter by a specific Item Category ID (from get_item_categories)'),
 				payment_category_id: z.number().int().optional().describe('Filter by a specific Payment Category ID (from get_payment_categories)'),
@@ -83,19 +50,24 @@ export function createServer(env: Env) {
 				max_amount: z.number().optional().describe('Only include transactions with amount <= this value.'),
 				year: z.number().int().optional().describe('Year to filter by (use together with month). Only applies when neither start_date nor end_date is provided.'),
 				month: z.number().int().min(1).max(12).optional().describe('Month 1-12 to filter by (use together with year). Only applies when neither start_date nor end_date is provided.'),
+				timezone: timeZoneSchema,
 				limit: z.number().int().min(1).max(500).optional().describe('Maximum number of records to return (default 50, maximum 500)'),
 				offset: z.number().int().min(0).optional().describe('Number of records to skip for pagination (default 0)'),
 			},
 			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
-		async ({ user_id, search_term, start_date, end_date, year, month, item_category_id, payment_category_id, min_amount, max_amount, limit, offset }) => {
+		async ({ user_id, search_term, start_date, end_date, year, month, item_category_id, payment_category_id, min_amount, max_amount, timezone, limit, offset }) => {
 			const userId = user_id || 1;
+			const timeZone = resolveTimeZone(timezone);
+			if (!timeZone) {
+				return { content: [{ type: 'text', text: `Invalid timezone: "${timezone}". Use an IANA time zone like "Asia/Taipei".` }], isError: true };
+			}
 
-			let startDateUtc = start_date ? toUtcIsoBoundary(start_date, 'start') : null;
+			let startDateUtc = start_date ? toUtcIsoBoundary(start_date, 'start', timeZone) : null;
 			if (start_date && !startDateUtc) {
 				return { content: [{ type: 'text', text: `Invalid start_date: "${start_date}". Use ISO format like YYYY-MM-DD.` }], isError: true };
 			}
-			let endDateUtc = end_date ? toUtcIsoBoundary(end_date, 'end') : null;
+			let endDateUtc = end_date ? toUtcIsoBoundary(end_date, 'end', timeZone) : null;
 			if (end_date && !endDateUtc) {
 				return { content: [{ type: 'text', text: `Invalid end_date: "${end_date}". Use ISO format like YYYY-MM-DD.` }], isError: true };
 			}
@@ -104,12 +76,12 @@ export function createServer(env: Env) {
 				if (year === undefined || month === undefined) {
 					return { content: [{ type: 'text', text: 'Provide both year and month together to filter by a calendar month.' }], isError: true };
 				}
-				const range = monthUtcRange(year, month);
+				const range = monthRangeUtc(year, month, timeZone);
 				if (!range) {
 					return { content: [{ type: 'text', text: `Invalid year/month: ${year}/${month}.` }], isError: true };
 				}
-				startDateUtc = range.start;
-				endDateUtc = range.end;
+				startDateUtc = range.startDateUtc;
+				endDateUtc = range.endDateUtc;
 			}
 
 			let query = `SELECT t.transaction_id, t.transaction_date, t.item_name, ic.name as item_category,
@@ -177,18 +149,23 @@ export function createServer(env: Env) {
 				user_id: z.number().optional().describe('User ID (default 1)'),
 				transaction_date: z
 					.string()
-					.describe('Date of the transaction (ISO format, e.g. YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss.sssZ). A date-only value is stored as the start of that day in UTC.'),
+					.describe('Date of the transaction (ISO format, e.g. YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss.sssZ). A date-only value is stored as the start of that calendar day in the timezone parameter; a naive date-time is read as wall-clock time in that zone.'),
 				item_name: z.string().describe('Name of the item or service'),
 				item_category_id: z.number().describe('ID of the item category. Look it up with get_item_categories.'),
 				amount: z.number().describe('Transaction amount. Positive = expense (money spent), negative = income (money received).'),
 				payment_category_id: z.number().describe('ID of the payment category. Look it up with get_payment_categories.'),
 				notes: z.string().optional().describe('Optional notes about the transaction'),
+				timezone: timeZoneSchema,
 			},
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		},
-		async ({ user_id, transaction_date, item_name, item_category_id, amount, payment_category_id, notes }) => {
+		async ({ user_id, transaction_date, item_name, item_category_id, amount, payment_category_id, notes, timezone }) => {
 			const userId = user_id || 1;
-			const transactionDateUtc = toUtcIso(transaction_date);
+			const timeZone = resolveTimeZone(timezone);
+			if (!timeZone) {
+				return { content: [{ type: 'text', text: `Invalid timezone: "${timezone}". Use an IANA time zone like "Asia/Taipei".` }], isError: true };
+			}
+			const transactionDateUtc = toUtcIso(transaction_date, timeZone);
 			if (!transactionDateUtc) {
 				return {
 					content: [{ type: 'text', text: `Invalid transaction_date: "${transaction_date}". Use ISO format like YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss.sssZ.` }],
@@ -221,18 +198,25 @@ export function createServer(env: Env) {
 			inputSchema: {
 				transaction_id: z.number().describe('ID of the transaction to update'),
 				user_id: z.number().optional().describe('User ID (default 1)'),
-				transaction_date: z.string().describe('Date of the transaction (ISO format, e.g. YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss.sssZ)'),
+				transaction_date: z
+					.string()
+					.describe('Date of the transaction (ISO format, e.g. YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss.sssZ). Date-only and naive values are interpreted in the timezone parameter.'),
 				item_name: z.string().describe('Name of the item or service'),
 				item_category_id: z.number().describe('ID of the item category'),
 				amount: z.number().describe('Transaction amount. Positive = expense, negative = income.'),
 				payment_category_id: z.number().describe('ID of the payment category'),
 				notes: z.string().optional().describe('Notes about the transaction. Omit to keep existing notes; pass an empty string to clear them.'),
+				timezone: timeZoneSchema,
 			},
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 		},
-		async ({ transaction_id, user_id, transaction_date, item_name, item_category_id, amount, payment_category_id, notes }) => {
+		async ({ transaction_id, user_id, transaction_date, item_name, item_category_id, amount, payment_category_id, notes, timezone }) => {
 			const userId = user_id || 1;
-			const transactionDateUtc = toUtcIso(transaction_date);
+			const timeZone = resolveTimeZone(timezone);
+			if (!timeZone) {
+				return { content: [{ type: 'text', text: `Invalid timezone: "${timezone}". Use an IANA time zone like "Asia/Taipei".` }], isError: true };
+			}
+			const transactionDateUtc = toUtcIso(transaction_date, timeZone);
 			if (!transactionDateUtc) {
 				return {
 					content: [{ type: 'text', text: `Invalid transaction_date: "${transaction_date}". Use ISO format like YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss.sssZ.` }],
